@@ -1,0 +1,132 @@
+# Managed by https://github.com/polyvariant/polyvariant-repos (private): edits made here get overwritten.
+name: release on comment
+
+# `/release` on a release reminder issue, from someone with write access: creates the suggested release.
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write # comments, reactions, closing the reminder
+  actions: read # find the release's CI runs
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  ISSUE: ${{ github.event.issue.number }}
+  TITLE: ${{ github.event.issue.title }}
+  COMMENT_ID: ${{ github.event.comment.id }}
+  COMMENTER: ${{ github.event.comment.user.login }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  release:
+    if: >-
+      !github.event.issue.pull_request &&
+      github.event.issue.state == 'open' &&
+      github.event.issue.user.login == 'polyvariant-release-reminder[bot]' &&
+      github.event.comment.body == '/release'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-on-comment
+    steps:
+      - name: check commenter
+        run: |
+          permission=$(gh api "repos/$GH_REPO/collaborators/$COMMENTER/permission" --jq .permission)
+          case "$permission" in
+            admin | maintain | write) ;;
+            *)
+              gh api "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions" -f content=confused >/dev/null
+              echo "::error::$COMMENTER has $permission access; releasing needs write."
+              exit 1
+              ;;
+          esac
+          gh api "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions" -f content=eyes >/dev/null
+
+      - name: check version
+        id: version
+        run: |
+          fail() {
+            echo "::error::$1"
+            echo "error=$1" >>"$GITHUB_OUTPUT"
+            exit 1
+          }
+          version=${TITLE#"Suggested release: "}
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "No version in the issue title."
+
+          # The reminder is only refreshed monthly: there may have been a release since.
+          tags=$(gh api --paginate "repos/$GH_REPO/tags" --jq '.[].name')
+          latest=$(grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$tags" | sort -V | tail -n1 || true)
+          next=$(awk -F. -v OFS=. '{ $3 += 1; print }' <<<"$latest")
+          [ "$version" = "$next" ] || fail "This reminder is outdated: the latest release is $latest."
+
+          branch=$(gh api "repos/$GH_REPO" --jq .default_branch)
+          sha=$(gh api "repos/$GH_REPO/commits/$branch" --jq .sha)
+          {
+            echo "version=$version"
+            echo "sha=$sha"
+          } >>"$GITHUB_OUTPUT"
+
+      # Not the workflow's own token: tags it pushes don't trigger workflows, so nothing would get published.
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_REMINDER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_REMINDER_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: create release
+        id: release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA: ${{ steps.version.outputs.sha }}
+        run: |
+          url=$(gh release create "$VERSION" --target "$SHA" --title "$VERSION" \
+            --generate-notes --notes "Requested by @$COMMENTER in #$ISSUE.")
+          echo "url=$url" >>"$GITHUB_OUTPUT"
+
+      - name: find CI runs
+        id: ci
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for _ in {1..12}; do
+            sleep 5
+            runs=$(gh api "repos/$GH_REPO/actions/runs?event=push&branch=$VERSION" \
+              --jq '.workflow_runs[] | "- [\(.name)](\(.html_url))"')
+            if [ -n "$runs" ]; then
+              {
+                echo "runs<<END_OF_RUNS"
+                echo "$runs"
+                echo "END_OF_RUNS"
+              } >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::error::No CI run started for $VERSION."
+          exit 1
+
+      - name: report
+        # Nothing more to say to someone without write access.
+        if: always() && steps.version.outcome != 'skipped'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          VERSION_ERROR: ${{ steps.version.outputs.error }}
+          URL: ${{ steps.release.outputs.url }}
+          CI_RUNS: ${{ steps.ci.outputs.runs }}
+        run: |
+          if [ -n "$CI_RUNS" ]; then
+            reaction=+1
+            body="🚀 Created [\`$VERSION\`]($URL). CI is publishing it:"$'\n\n'"$CI_RUNS"
+          elif [ -n "$URL" ]; then
+            reaction=-1
+            body="⚠️ Created [\`$VERSION\`]($URL), but no CI run has started for its tag, so it may not get published. [View run]($RUN_URL)."
+          else
+            reaction=-1
+            body="❌ Not released. ${VERSION_ERROR:-Something failed.} [View run]($RUN_URL)."
+          fi
+          gh issue comment "$ISSUE" --body "$body"
+          gh api "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions" -f content="$reaction" >/dev/null
+          if [ "$reaction" = +1 ]; then gh issue close "$ISSUE" --reason completed; fi
